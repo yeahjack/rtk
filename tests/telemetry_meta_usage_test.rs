@@ -79,3 +79,12 @@ fn test_a_database_that_cannot_be_opened_changes_nothing() {
         "not a sqlite database"
     );
 }
+
+#[test]
+fn forget_is_quiet_about_missing_history_sidecars() {
+    let (_tmp, home) = fresh_home();
+    let out = run_rtk(&["telemetry", "forget"], &home, &home.join("rtk.db"));
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("could not delete"), "{stderr}");
+}
