@@ -1392,101 +1392,62 @@ impl SearchCollector {
     }
 
     fn finish(self, show_file: bool, show_line: bool) -> String {
-        let total_files = self.total_files();
-        let mut body = String::new();
-        let mut shown = 0usize;
-        let mut skipped_files = 0usize;
-        let mut final_skipped_tee = String::new();
-        let mut final_skipped_truncated = false;
-
-        for (idx, (file, bucket)) in self.by_file.into_iter().enumerate() {
+        let mut page = SearchPage::default();
+        let mut shown = 0;
+        let mut skipped_files = self.extra_files;
+        let mut skipped = String::new();
+        let mut truncated = false;
+        for (idx, (file, bucket)) in self.by_file.iter().enumerate() {
             if shown >= self.max_results {
                 skipped_files += 1;
                 append_bucket_to_skipped(
-                    &mut final_skipped_tee,
-                    &mut final_skipped_truncated,
+                    &mut skipped,
+                    &mut truncated,
                     self.caps.skipped_tee_cap,
-                    &file,
-                    &bucket,
+                    file,
+                    bucket,
                 );
                 continue;
             }
-
-            let file_display = compact_path(&file);
-            let mut file_shown = 0usize;
-            let mut prev_line: usize = 0;
-            for (line_num, is_match, content) in bucket.shown_entries.iter().take(self.per_file) {
-                if shown >= self.max_results {
-                    break;
-                }
-                if self.has_context && prev_line > 0 && *line_num > prev_line + 1 {
-                    body.push_str("--\n");
-                }
-                prev_line = *line_num;
-                write_match_line(
-                    &mut body,
-                    &file_display,
-                    *line_num,
-                    *is_match,
-                    content,
-                    show_file,
-                    show_line,
-                );
-                shown += 1;
-                file_shown += 1;
-            }
-
-            let remaining = bucket.total_entries.saturating_sub(file_shown);
-            if remaining == 0 {
-                continue;
-            }
-            let has_buffered_hidden =
-                bucket.shown_entries.len() > file_shown || !bucket.overflow_tee.is_empty();
-            if !has_buffered_hidden {
-                let _ = writeln!(body, "  +{} more in {}", remaining, file_display);
-                continue;
-            }
-            // Tee the file's buffered matches (real path) so the tail hint recovers them
-            // openably, skipping the lines already shown.
-            let mut full_block = match_block(&file, &bucket.shown_entries);
-            full_block.push_str(&bucket.overflow_tee);
-            if bucket.overflow_tee_truncated {
-                full_block.push_str(TEE_TRUNCATED_FOOTER);
-            }
-            match crate::core::tee::force_tee_tail_hint(
-                &full_block,
-                &grep_slug(idx, &file),
-                file_shown + 1,
-            ) {
-                Some(hint) => {
-                    let _ = writeln!(body, "  +{} more in {} {}", remaining, file_display, hint);
-                }
-                None => {
-                    let _ = writeln!(body, "  +{} more in {}", remaining, file_display);
-                }
-            }
+            let limit = self.per_file.min(self.max_results - shown);
+            let display = compact_path(file);
+            let count = bucket.write_entries(
+                &mut page.body,
+                &display,
+                limit,
+                self.has_context,
+                show_file,
+                show_line,
+            );
+            shown += count;
+            page.file_tail(bucket, idx, file, &display, count);
         }
-
-        skipped_files += self.extra_files;
         if skipped_files > 0 {
             append_capped_text(
-                &mut final_skipped_tee,
-                &mut final_skipped_truncated,
+                &mut skipped,
+                &mut truncated,
                 self.caps.skipped_tee_cap,
                 &self.skipped_tee,
             );
-            if self.skipped_tee_truncated {
-                final_skipped_truncated = true;
-            }
-            if final_skipped_truncated && !final_skipped_tee.is_empty() {
-                final_skipped_tee.push_str(TEE_TRUNCATED_FOOTER);
-            }
-            let hint = crate::core::tee::force_tee_tail_hint(&final_skipped_tee, "grep_skipped", 1)
-                .map(|h| format!(" {}", h))
-                .unwrap_or_default();
-            let _ = writeln!(body, "+{} more files{}", skipped_files, hint);
+            let _ = write!(page.body, "+{skipped_files} more files");
+            page.tail(
+                skipped,
+                truncated || self.skipped_tee_truncated,
+                "grep_skipped".into(),
+                1,
+            );
         }
+        self.render_page(page.finish(), shown, skipped_files, show_file, show_line)
+    }
 
+    fn render_page(
+        &self,
+        body: String,
+        shown: usize,
+        skipped_files: usize,
+        show_file: bool,
+        show_line: bool,
+    ) -> String {
         // Switch to the grouped form only when capping actually shrank the output;
         // otherwise emit the faithful baseline, so RTK never exceeds the real command.
         let capped = shown < self.total_matches
@@ -1496,14 +1457,16 @@ impl SearchCollector {
         let rtk_output = if capped {
             format!(
                 "{} matches in {} files:\n\n{}",
-                self.total_matches, total_files, body
+                self.total_matches,
+                self.total_files(),
+                body
             )
         } else {
             body
         };
 
-        if let Some(plain_raw) = self.plain_raw {
-            let plain = render_plain(&plain_raw, show_file, show_line);
+        if let Some(plain_raw) = &self.plain_raw {
+            let plain = render_plain(plain_raw, show_file, show_line);
             if capped && rtk_output.len() < plain.len() {
                 rtk_output
             } else {
@@ -1512,6 +1475,116 @@ impl SearchCollector {
         } else {
             rtk_output
         }
+    }
+}
+
+impl FileBucket {
+    fn write_entries(
+        &self,
+        body: &mut String,
+        display: &str,
+        limit: usize,
+        context: bool,
+        show_file: bool,
+        show_line: bool,
+    ) -> usize {
+        let mut prev = 0;
+        for (line, is_match, content) in self.shown_entries.iter().take(limit) {
+            if context && prev > 0 && *line > prev + 1 {
+                body.push_str("--\n");
+            }
+            prev = *line;
+            write_match_line(
+                body, display, *line, *is_match, content, show_file, show_line,
+            );
+        }
+        self.shown_entries.len().min(limit)
+    }
+}
+
+#[derive(Default)]
+struct SearchPage {
+    body: String,
+    tails: Vec<PendingTail>,
+}
+
+struct PendingTail {
+    position: usize,
+    content: String,
+    slug: String,
+    offset: usize,
+}
+
+impl SearchPage {
+    fn file_tail(
+        &mut self,
+        bucket: &FileBucket,
+        idx: usize,
+        file: &str,
+        display: &str,
+        shown: usize,
+    ) {
+        let remaining = bucket.total_entries.saturating_sub(shown);
+        if remaining == 0 {
+            return;
+        }
+        let _ = write!(self.body, "  +{remaining} more in {display}");
+        if bucket.shown_entries.len() <= shown && bucket.overflow_tee.is_empty() {
+            self.body.push('\n');
+            return;
+        }
+        let mut block = match_block(file, &bucket.shown_entries);
+        block.push_str(&bucket.overflow_tee);
+        self.tail(
+            block,
+            bucket.overflow_tee_truncated,
+            grep_slug(idx, file),
+            shown + 1,
+        );
+    }
+
+    fn tail(&mut self, mut content: String, truncated: bool, slug: String, offset: usize) {
+        if !content.is_empty() {
+            if truncated {
+                content.push_str(TEE_TRUNCATED_FOOTER);
+            }
+            self.tails.push(PendingTail {
+                position: self.body.len(),
+                content,
+                slug,
+                offset,
+            });
+        }
+        self.body.push('\n');
+    }
+
+    fn finish(self) -> String {
+        if self.tails.is_empty() {
+            return self.body;
+        }
+        // A later file can evict an earlier one. Only publish hints after the batch commits.
+        let requests: Vec<_> = self
+            .tails
+            .iter()
+            .map(|tail| crate::core::tee::TailHint {
+                content: &tail.content,
+                command_slug: &tail.slug,
+                line_offset: tail.offset,
+            })
+            .collect();
+        let hints = crate::core::tee::force_tee_tail_hints(&requests);
+        let mut output = String::with_capacity(self.body.len());
+        let mut start = 0;
+        for (tail, hint) in self.tails.iter().zip(hints) {
+            output.push_str(&self.body[start..tail.position]);
+            if let Some(hint) = hint {
+                output.push(' ');
+                output.push_str(&hint);
+            }
+            start = tail.position;
+        }
+        output.push_str(&self.body[start..]);
+        output
     }
 }
 
