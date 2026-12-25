@@ -1116,6 +1116,9 @@ struct SearchCollector {
     by_file: BTreeMap<String, FileBucket>,
     stored_entry_bytes: usize,
     total_per_file_tee_bytes: usize,
+    // Soft per-file limit under contention, always subject to the hard byte caps.
+    tail_share: usize,
+    last_visible: Option<String>,
     entries_capped: bool,
 
     extra_files: usize,
@@ -1160,6 +1163,8 @@ impl SearchCollector {
             by_file: BTreeMap::new(),
             stored_entry_bytes: 0,
             total_per_file_tee_bytes: 0,
+            tail_share: caps.per_file_tee_cap.min(caps.total_per_file_tee_cap),
+            last_visible: None,
             entries_capped: false,
             extra_files: 0,
             last_untracked_file: String::new(),
@@ -1254,65 +1259,47 @@ impl SearchCollector {
         ControlFlow::Continue(())
     }
 
-    fn route_match(&mut self, file: &str, line_num: usize, is_match: bool, content: &str) {
-        if self.by_file.contains_key(file) {
-            self.record_in_existing_bucket(file, line_num, is_match, content);
-            return;
-        }
-
-        if self.max_results == 0 {
-            self.record_untracked(file, line_num, is_match, content);
-            return;
-        }
-
+    fn admit_file(&mut self, file: &str) -> bool {
         if self.by_file.len() < self.max_results {
-            self.by_file.insert(file.to_string(), FileBucket::default());
-            self.record_in_existing_bucket(file, line_num, is_match, content);
-            return;
+            return true;
         }
-
-        let should_evict_last = self
+        if self
             .by_file
             .last_key_value()
-            .is_some_and(|(last, _)| file < last.as_str());
-        if should_evict_last {
-            if let Some((evicted_file, evicted_bucket)) = self.by_file.pop_last() {
-                self.reclaim_and_archive_evicted(&evicted_file, evicted_bucket);
-            }
-            self.by_file.insert(file.to_string(), FileBucket::default());
-            self.record_in_existing_bucket(file, line_num, is_match, content);
-        } else {
-            self.record_untracked(file, line_num, is_match, content);
+            .is_some_and(|(last, _)| file < last.as_str())
+            && let Some((name, bucket)) = self.by_file.pop_last()
+        {
+            self.reclaim_and_archive_evicted(&name, bucket);
+            return true;
         }
+        false
     }
 
-    fn record_in_existing_bucket(
-        &mut self,
-        file: &str,
-        line_num: usize,
-        is_match: bool,
-        content: &str,
-    ) {
-        let Some(bucket) = self.by_file.get_mut(file) else {
-            return;
+    fn route_match(&mut self, file: &str, line_num: usize, is_match: bool, content: &str) {
+        let bucket = match self.by_file.get_mut(file) {
+            Some(bucket) => bucket,
+            None => {
+                if !self.admit_file(file) {
+                    return self.record_untracked(file, line_num, is_match, content);
+                }
+                self.by_file.entry(file.to_owned()).or_default()
+            }
         };
         bucket.total_entries += 1;
-        if is_match {
-            bucket.total_matches += 1;
-            if !self.has_context && bucket.total_matches > self.per_file {
-                self.any_file_match_overflow = true;
-            }
-        }
+        bucket.total_matches += usize::from(is_match);
+        self.any_file_match_overflow |= !self.has_context && bucket.total_matches > self.per_file;
 
-        let per_file_limit = self.per_file.min(self.max_results);
-        if bucket.shown_entries.len() < per_file_limit {
+        if bucket.overflow_tee_truncated {
+            return;
+        }
+        let cleaned = clean_line(
+            content,
+            self.max_line_len,
+            self.context_re.as_ref(),
+            &self.pattern_display,
+        );
+        if bucket.shown_entries.len() < self.per_file.min(self.max_results) {
             if self.stored_entry_bytes < self.caps.raw_cap {
-                let cleaned = clean_line(
-                    content,
-                    self.max_line_len,
-                    self.context_re.as_ref(),
-                    &self.pattern_display,
-                );
                 let cost = cleaned.len().saturating_add(32);
                 bucket.shown_entry_bytes = bucket.shown_entry_bytes.saturating_add(cost);
                 self.stored_entry_bytes = self.stored_entry_bytes.saturating_add(cost);
@@ -1321,33 +1308,74 @@ impl SearchCollector {
             }
             self.entries_capped = true;
         }
-
-        if bucket.overflow_tee_truncated
-            || self.total_per_file_tee_bytes >= self.caps.total_per_file_tee_cap
-            || bucket.overflow_tee.len() >= self.caps.per_file_tee_cap
-        {
-            bucket.overflow_tee_truncated = true;
-            return;
-        }
-
-        let cleaned = clean_line(
-            content,
-            self.max_line_len,
-            self.context_re.as_ref(),
-            &self.pattern_display,
-        );
-        let prev_len = bucket.overflow_tee.len();
+        let previous = bucket.overflow_tee.len();
         push_match_block_line(&mut bucket.overflow_tee, file, line_num, is_match, &cleaned);
-        let added = bucket.overflow_tee.len().saturating_sub(prev_len);
-        if bucket.overflow_tee.len() > self.caps.per_file_tee_cap
-            || self.total_per_file_tee_bytes.saturating_add(added)
-                > self.caps.total_per_file_tee_cap
-        {
-            bucket.overflow_tee.truncate(prev_len);
-            bucket.overflow_tee_truncated = true;
+        let requested = bucket.overflow_tee.len();
+        self.account_tail(file, previous, requested);
+    }
+
+    fn account_tail(&mut self, file: &str, previous: usize, requested: usize) {
+        // A long first line can use spare bytes, including space returned by
+        // an eviction, but must still respect the absolute per-file cap.
+        let limit = if previous == 0 {
+            self.caps.per_file_tee_cap
         } else {
-            self.total_per_file_tee_bytes = self.total_per_file_tee_bytes.saturating_add(added);
+            self.tail_share
+        };
+        self.total_per_file_tee_bytes += requested - previous;
+        if requested <= limit {
+            if self.total_per_file_tee_bytes <= self.caps.total_per_file_tee_cap {
+                return;
+            }
+            if requested <= self.tail_share && self.make_room(file, requested) {
+                return;
+            }
         }
+        let bucket = self.by_file.get_mut(file).expect("tracked overflow");
+        self.total_per_file_tee_bytes -= bucket.truncate_tail(previous);
+    }
+
+    // Once enough earlier entries fill the page, later files can only be
+    // skipped. Cache this upper bound to avoid scanning for every skipped file.
+    fn make_room(&mut self, file: &str, requested: usize) -> bool {
+        if self.last_visible.as_deref().is_some_and(|end| file > end) {
+            return false;
+        }
+        let mut slots = self.max_results;
+        let mut files = self.by_file.iter_mut();
+        let boundary = files.find(|(_, bucket)| {
+            slots = slots.saturating_sub(bucket.shown_entries.len());
+            slots == 0
+        });
+        if let Some((last, _)) = boundary {
+            self.last_visible = Some(last.clone());
+            if file > last.as_str() {
+                return false;
+            }
+            // Reverse arrival can push a previously visible file off the page.
+            // Return its overflow first. Its displayed prefix still goes into
+            // the separate skipped block, with a truncation notice.
+            if let Some((_, skipped)) = files.next() {
+                self.total_per_file_tee_bytes -= skipped.release_skipped_tail();
+            }
+        }
+        self.total_per_file_tee_bytes <= self.caps.total_per_file_tee_cap
+            || self.rebalance_tails(requested)
+    }
+
+    // Sweep only under pressure. Reducing the share geometrically bounds
+    // passes independently of input size while keeping byte utilization high.
+    fn rebalance_tails(&mut self, requested: usize) -> bool {
+        while requested <= self.tail_share {
+            self.tail_share -= self.tail_share.div_ceil(64);
+            for bucket in self.by_file.values_mut() {
+                self.total_per_file_tee_bytes -= bucket.trim_tail(self.tail_share);
+            }
+            if self.total_per_file_tee_bytes <= self.caps.total_per_file_tee_cap {
+                return true;
+            }
+        }
+        false
     }
 
     fn reclaim_and_archive_evicted(&mut self, file: &str, bucket: FileBucket) {
@@ -1479,6 +1507,39 @@ impl SearchCollector {
 }
 
 impl FileBucket {
+    fn release_skipped_tail(&mut self) -> usize {
+        if self.shown_entries.is_empty() || self.overflow_tee.is_empty() {
+            return 0;
+        }
+        self.truncate_tail(0)
+    }
+
+    fn truncate_tail(&mut self, keep: usize) -> usize {
+        let removed = self.overflow_tee.len() - keep;
+        self.overflow_tee.truncate(keep);
+        self.overflow_tee.shrink_to_fit();
+        self.overflow_tee_truncated = true;
+        removed
+    }
+
+    // Keep a contiguous prefix, including at least one real line. Byte cuts
+    // may land inside UTF-8, so only truncate immediately after a newline.
+    fn trim_tail(&mut self, share: usize) -> usize {
+        if self.overflow_tee.len() <= share {
+            return 0;
+        }
+        let bytes = self.overflow_tee.as_bytes();
+        let keep = bytes[..share]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .or_else(|| self.overflow_tee.find('\n'))
+            .map_or(bytes.len(), |end| end + 1);
+        if keep == bytes.len() {
+            return 0;
+        }
+        self.truncate_tail(keep)
+    }
+
     fn write_entries(
         &self,
         body: &mut String,
@@ -3573,11 +3634,129 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_files_keep_complete_lines_at_exact_byte_limits() {
+        // Every rendered line ("a:2:猫\n") uses eight bytes. A and B each
+        // fill their quota before C starts overflowing on the last page slot.
+        let caps = CollectorCaps {
+            per_file_tee_cap: 16,
+            total_per_file_tee_cap: 32,
+            ..CollectorCaps::default()
+        };
+        let mut collector = SearchCollector::new(80, 6, 2, false, None, "猫".into(), caps);
+        for file in ["a", "b", "c", "d"] {
+            for n in 1..=2 {
+                let line = format!("{file}\x00{n}:猫");
+                assert!(collector.feed_line(&line, false).is_continue());
+            }
+        }
+        for (file, n) in [('a', 3), ('b', 3), ('a', 4), ('b', 4)] {
+            let line = format!("{file}\x00{n}:猫");
+            assert!(collector.feed_line(&line, false).is_continue());
+        }
+        assert_eq!(collector.total_per_file_tee_bytes, 32);
+        assert_eq!(collector.by_file["a"].overflow_tee, "a:3:猫\na:4:猫\n");
+        for n in 3..=5 {
+            let line = format!("c\x00{n}:猫");
+            assert!(collector.feed_line(&line, false).is_continue());
+        }
+        for file in ["a", "b", "c"] {
+            let bucket = &collector.by_file[file];
+            assert_eq!(bucket.overflow_tee, format!("{file}:3:猫\n"));
+            assert!(bucket.overflow_tee_truncated);
+        }
+        // D fits in the skipped block in full, so it must not get a footer.
+        assert!(!collector.by_file["d"].overflow_tee_truncated);
+        assert_eq!(collector.total_per_file_tee_bytes, 24);
+    }
+
+    #[test]
+    fn skipped_files_do_not_shorten_visible_recall_tails() {
+        for files in [
+            ["a", "b", "c", "d", "e", "f"],
+            ["f", "e", "d", "c", "b", "a"],
+        ] {
+            let caps = CollectorCaps {
+                per_file_tee_cap: 128,
+                total_per_file_tee_cap: 256,
+                ..CollectorCaps::default()
+            };
+            let mut collector = SearchCollector::new(80, 6, 3, false, None, "hit".into(), caps);
+            for file in files {
+                for n in 1..=30 {
+                    let line = format!("{file}\x00{n}:hit {}", "x".repeat(12));
+                    assert!(collector.feed_line(&line, false).is_continue());
+                }
+            }
+            for file in ["a", "b"] {
+                assert_eq!(collector.by_file[file].overflow_tee.lines().count(), 6);
+            }
+            assert_eq!(collector.total_per_file_tee_bytes, 252);
+            assert!(collector.by_file["c"].overflow_tee.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_skipped_tail_can_use_the_last_free_bytes_without_displacing_a_peer() {
+        let caps = CollectorCaps {
+            per_file_tee_cap: 8,
+            total_per_file_tee_cap: 16,
+            ..CollectorCaps::default()
+        };
+        let mut collector = SearchCollector::new(80, 4, 2, false, None, "猫".into(), caps);
+        for line in [
+            "a\x001:猫",
+            "a\x002:猫",
+            "a\x003:猫",
+            "b\x001:猫",
+            "b\x002:猫",
+            "c\x001:猫",
+            "c\x002:猫",
+            "c\x003:猫",
+        ] {
+            assert!(collector.feed_line(line, false).is_continue());
+        }
+        assert_eq!(collector.by_file["c"].overflow_tee, "c:3:猫\n");
+        assert_eq!(collector.total_per_file_tee_bytes, 16);
+    }
+
+    #[test]
+    fn collector_reuses_space_after_a_tail_is_evicted() {
+        let caps = CollectorCaps {
+            per_file_tee_cap: 128,
+            total_per_file_tee_cap: 128,
+            ..CollectorCaps::default()
+        };
+        let mut collector = SearchCollector::new(100, 2, 1, false, None, "hit".into(), caps);
+        for name in ["z", "y", "a"] {
+            for n in 1..=3 {
+                let line = format!("{name}\x00{n}:hit {}", "x".repeat(64));
+                assert!(collector.feed_line(&line, false).is_continue());
+            }
+            // A protected first line did not free any bytes when trimming.
+            assert_eq!(
+                collector.total_per_file_tee_bytes,
+                collector
+                    .by_file
+                    .values()
+                    .map(|bucket| bucket.overflow_tee.len())
+                    .sum::<usize>()
+            );
+        }
+        // The first two tails cannot coexist. A newly admitted file can use
+        // space returned by eviction even after the shared limit was hit.
+        assert!(collector.by_file["a"].overflow_tee.starts_with("a:2:hit "));
+        assert_eq!(
+            collector.total_per_file_tee_bytes,
+            collector.by_file["a"].overflow_tee.len()
+        );
+    }
+
+    #[test]
     fn collector_exhausted_total_per_file_tee_cap_does_not_emit_banner_only_hint() {
         let caps = CollectorCaps {
             raw_cap: 16 * 1024,
             per_file_tee_cap: 256,
-            total_per_file_tee_cap: 256,
+            total_per_file_tee_cap: 80,
             skipped_tee_cap: 256,
         };
         let mut collector = SearchCollector::new(
@@ -3590,12 +3769,12 @@ mod tests {
             caps,
         );
 
-        // File A fills the entire `total_per_file_tee_cap` (256 bytes).
+        // Only one complete overflow line can fit across both files.
         for i in 1..=20 {
             let line = format!("a.rs\x00{i}:hit {}", "x".repeat(40));
             assert!(collector.feed_line(&line, false).is_continue());
         }
-        // File B has overflow entries past `per_file`, but zero `total_per_file_tee_cap` remains.
+        // Keeping B would require dropping the only recoverable line in A.
         for i in 1..=10 {
             let line = format!("b.rs\x00{i}:hit {}", "y".repeat(40));
             assert!(collector.feed_line(&line, false).is_continue());
