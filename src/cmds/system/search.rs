@@ -3,6 +3,8 @@
 //! Runs the agent's exact engine (grep or rg) — never substituting one for the other — and
 //! compresses its output by grouping matches by file, capping, and teeing overflow.
 
+mod match_window;
+
 use crate::core::arg_tokenizer::{self, Dialect, Token, TokenKind, ValueSpec};
 use crate::core::guard::never_worse;
 use crate::core::shell::{display_args, with_args};
@@ -15,6 +17,7 @@ use crate::core::utils::{ChildArgExt, resolved_command, strip_ansi};
 use crate::core::{args_utils, config, line_cap};
 use anyhow::{Context, Result};
 use regex::Regex;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -201,6 +204,7 @@ fn extract_pattern_path<T: AsRef<str>>(
     // `None` until the user says either way; the last spelling wins, as both engines do.
     let mut show_file_flag: Option<bool> = None;
     let mut show_line_flag: Option<bool> = None;
+    let mut fixed = false;
     let mut recursive = false;
     let mut context = false;
     let mut i = 0;
@@ -214,6 +218,7 @@ fn extract_pattern_path<T: AsRef<str>>(
                 }
             }
             TokenKind::Long => {
+                fixed |= t.text == "fixed-strings";
                 if t.text == "file" {
                     patterns_from_file = true;
                 }
@@ -281,6 +286,7 @@ fn extract_pattern_path<T: AsRef<str>>(
                 // Letter by letter, so `-hH` and `-Hh` land where the engine lands them: the
                 // later spelling wins.
                 for c in cluster {
+                    fixed |= c.text == "F";
                     if is_show_file_token(c.kind, c.text) {
                         show_file_flag = Some(true);
                     } else if is_show_file_off_token(engine, c.kind, c.text) {
@@ -364,6 +370,7 @@ fn extract_pattern_path<T: AsRef<str>>(
     };
 
     let detected = DetectedFlags {
+        fixed,
         show_file: show_file_flag,
         show_line: show_line_flag.unwrap_or(false),
         recursive,
@@ -935,7 +942,12 @@ pub fn run(
         plain
     };
     // The faithful form prints a matched minified bundle or JSONL record whole.
-    let output = line_cap::cap_long_lines(&output, &real_cmd);
+    let output = match patterns.as_slice() {
+        [needle] if detected_flags.fixed && !needle.is_empty() && !capped => {
+            match_window::cap(&output, &raw_output, &real_cmd, needle)
+        }
+        _ => line_cap::cap_long_lines(&output, &real_cmd),
+    };
 
     print!("{}", output);
     timer.track(&real_cmd, &rtk_label, &raw_output, &output);
@@ -1108,6 +1120,7 @@ fn is_context_token(engine: Engine, kind: TokenKind, text: &str) -> bool {
 /// pushed into `flags` as a bare string, could otherwise be misread as one of these).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct DetectedFlags {
+    fixed: bool,
     /// What the user asked for with `-H`/`--with-filename` (`Some(true)`) or
     /// `-h`/`--no-filename` (`Some(false)`), last spelling winning as both engines do; `None`
     /// when they said neither, leaving the decision to `recursive` and to the paths (multiple

@@ -47,6 +47,15 @@ fn cap_with<'a>(
     max: usize,
     hint: impl FnOnce() -> Option<String>,
 ) -> Cow<'a, str> {
+    cap_lines(output, max, hint, |_, _| None)
+}
+
+pub(crate) fn cap_lines<'a>(
+    output: &'a str,
+    max: usize,
+    hint: impl FnOnce() -> Option<String>,
+    mut window: impl FnMut(usize, &str) -> Option<String>,
+) -> Cow<'a, str> {
     if max == 0 || !output.split('\n').any(|line| exceeds(line, max)) {
         return Cow::Borrowed(output);
     }
@@ -65,7 +74,11 @@ fn cap_with<'a>(
         match body.char_indices().nth(max) {
             Some((cut, _)) => {
                 let hidden = body[cut..].chars().count();
-                capped.push_str(&body[..cut]);
+                if let Some(preview) = window(i, body) {
+                    capped.push_str(&preview);
+                } else {
+                    capped.push_str(&body[..cut]);
+                }
                 capped.push_str(&format!("… [+{hidden} chars] {hint}"));
             }
             None => capped.push_str(body),
